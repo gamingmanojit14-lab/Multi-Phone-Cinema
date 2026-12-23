@@ -1,0 +1,6 @@
+{
+  "name": "Multi-Phone Cinema",
+  "description": "Synchronized vertical cinema display turning 2 to 4 Android smartphones into one continuous movie screen over local Wi-Fi using OpenGL ES, Media3, HTTP Range streaming, and WebRTC.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
