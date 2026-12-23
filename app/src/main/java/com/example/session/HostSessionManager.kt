@@ -101,100 +101,111 @@ class HostSessionManager(
         val generatedPin = SessionSecurity.generatePin()
         val generatedToken = SessionSecurity.generateSessionToken()
         val expiry = System.currentTimeMillis() + SessionSecurity.DEFAULT_SESSION_TTL_MS
-        val ip = LocalNetworkHelper.getLocalIpAddress()
 
         _sessionId.value = sid
         _pin.value = generatedPin
         _token.value = generatedToken
         _expiresAtMs.value = expiry
-        _hostIp.value = ip
 
-        val http = mediaServer.start(8765)
-        _httpPort.value = http
-        if (movie != null) {
-            mediaServer.configureMedia(
-                uri = Uri.parse(movie.uriString),
-                mimeType = movie.mimeType,
-                knownSizeBytes = movie.fileSizeBytes,
-                token = generatedToken,
-                expiresAtMs = expiry,
-                supportsSeekableFd = movie.supportsSeekableFd
-            )
-        }
+        scope.launch {
+            val ip = LocalNetworkHelper.getLocalIpAddress()
+            _hostIp.value = ip
 
-        val server = SimpleWebSocketServer(
-            onClientConnected = { _, _ -> },
-            onTextMessage = { clientId, remoteIp, text -> handleIncomingMessage(clientId, remoteIp, text) },
-            onClientDisconnected = { clientId -> handleDisconnect(clientId) }
-        )
-        val ws = server.start(8766)
-        wsServer = server
-        _wsPort.value = ws
-
-        _devices.value = assignmentManager.configure(
-            newScreenCount = screenCount,
-            newHostPosition = hostPosition,
-            hostDeviceId = hostDeviceId,
-            hostDeviceName = hostName,
-            hostIp = ip
-        )
-
-        webRtcManager = WebRtcSyncManager(
-            context = context,
-            localDeviceId = hostDeviceId,
-            sendSignal = { targetDeviceId, msg ->
-                deviceToClientId[targetDeviceId]?.let { cid ->
-                    wsServer?.sendToClient(cid, ProtocolCodec.encode(msg))
-                }
-            },
-            onDataMessage = { peerId, json ->
-                ProtocolCodec.decode(json)?.let { msg ->
-                    handleRtcDataMessage(peerId, msg)
-                }
-            },
-            onPeerStateChanged = { peerId, connected ->
-                _devices.value = assignmentManager.updateDevice(peerId) {
-                    it.copy(
-                        webRtcConnected = connected,
-                        syncHealth = if (connected) SyncHealth.SYNCED else it.syncHealth
+            val http = runCatching { mediaServer.start(8765) }.getOrDefault(0)
+            _httpPort.value = http
+            if (movie != null) {
+                runCatching {
+                    mediaServer.configureMedia(
+                        uri = Uri.parse(movie.uriString),
+                        mimeType = movie.mimeType,
+                        knownSizeBytes = movie.fileSizeBytes,
+                        token = generatedToken,
+                        expiresAtMs = expiry,
+                        supportsSeekableFd = movie.supportsSeekableFd
                     )
                 }
-                _webRtcPeerCount.value = webRtcManager?.connectedPeerCount() ?: 0
             }
-        ).also {
-            it.initialize()
-            it.setAudioMixEnabled(audioMode == AudioRoutingMode.WEBRTC_MIX)
-        }
 
-        _qrJson.value = ProtocolCodec.encodeQr(
-            QrPairingJson(
-                sid = sid,
-                ip = ip,
-                http = http,
-                ws = ws,
-                pin = generatedPin,
-                tok = generatedToken,
-                n = screenCount,
-                exp = expiry
+            val server = SimpleWebSocketServer(
+                onClientConnected = { _, _ -> },
+                onTextMessage = { clientId, remoteIp, text -> handleIncomingMessage(clientId, remoteIp, text) },
+                onClientDisconnected = { clientId -> handleDisconnect(clientId) }
             )
-        )
+            val ws = runCatching { server.start(8766) }.getOrDefault(0)
+            wsServer = server
+            _wsPort.value = ws
 
-        _sessionActive.value = true
-        startHealthMonitor()
+            _devices.value = assignmentManager.configure(
+                newScreenCount = screenCount,
+                newHostPosition = hostPosition,
+                hostDeviceId = hostDeviceId,
+                hostDeviceName = hostName,
+                hostIp = ip
+            )
+
+            webRtcManager = WebRtcSyncManager(
+                context = context,
+                localDeviceId = hostDeviceId,
+                sendSignal = { targetDeviceId, msg ->
+                    deviceToClientId[targetDeviceId]?.let { cid ->
+                        wsServer?.sendToClient(cid, ProtocolCodec.encode(msg))
+                    }
+                },
+                onDataMessage = { peerId, json ->
+                    ProtocolCodec.decode(json)?.let { msg ->
+                        handleRtcDataMessage(peerId, msg)
+                    }
+                },
+                onPeerStateChanged = { peerId, connected ->
+                    _devices.value = assignmentManager.updateDevice(peerId) {
+                        it.copy(
+                            webRtcConnected = connected,
+                            syncHealth = if (connected) SyncHealth.SYNCED else it.syncHealth
+                        )
+                    }
+                    _webRtcPeerCount.value = webRtcManager?.connectedPeerCount() ?: 0
+                }
+            ).also {
+                it.initialize()
+                it.setAudioMixEnabled(audioMode == AudioRoutingMode.WEBRTC_MIX)
+            }
+
+            _qrJson.value = ProtocolCodec.encodeQr(
+                QrPairingJson(
+                    sid = sid,
+                    ip = ip,
+                    http = http,
+                    ws = ws,
+                    pin = generatedPin,
+                    tok = generatedToken,
+                    n = screenCount,
+                    exp = expiry
+                )
+            )
+
+            _sessionActive.value = true
+            startHealthMonitor()
+        }
     }
 
     fun updateMovie(movie: VideoMetadata) {
         currentMovie = movie
         if (!_sessionActive.value) return
-        mediaServer.configureMedia(
-            uri = Uri.parse(movie.uriString),
-            mimeType = movie.mimeType,
-            knownSizeBytes = movie.fileSizeBytes,
-            token = _token.value,
-            expiresAtMs = _expiresAtMs.value,
-            supportsSeekableFd = movie.supportsSeekableFd
-        )
-        broadcastMovieReady(movie)
+        val tok = _token.value
+        val exp = _expiresAtMs.value
+        scope.launch {
+            runCatching {
+                mediaServer.configureMedia(
+                    uri = Uri.parse(movie.uriString),
+                    mimeType = movie.mimeType,
+                    knownSizeBytes = movie.fileSizeBytes,
+                    token = tok,
+                    expiresAtMs = exp,
+                    supportsSeekableFd = movie.supportsSeekableFd
+                )
+            }
+            broadcastMovieReady(movie)
+        }
     }
 
     fun updateLayout(screenCount: Int, hostPosition: ScreenPosition) {
@@ -270,24 +281,31 @@ class HostSessionManager(
     fun stopSession() {
         heartbeatJob?.cancel()
         heartbeatJob = null
-        if (_sessionActive.value) {
-            val endMsg = WireMessage(
-                type = ProtocolTypes.SESSION_END,
-                sessionId = _sessionId.value,
-                senderId = hostDeviceId
-            )
-            wsServer?.broadcast(ProtocolCodec.encode(endMsg))
-        }
-        webRtcManager?.release()
-        webRtcManager = null
-        wsServer?.stop()
+        val activeServer = wsServer
+        val activeRtc = webRtcManager
+        val wasActive = _sessionActive.value
+        val sid = _sessionId.value
         wsServer = null
-        mediaServer.stop()
-        clientToDeviceId.clear()
-        deviceToClientId.clear()
+        webRtcManager = null
         _webRtcPeerCount.value = 0
         _sessionActive.value = false
         _qrJson.value = ""
+        clientToDeviceId.clear()
+        deviceToClientId.clear()
+
+        scope.launch {
+            if (wasActive && activeServer != null) {
+                val endMsg = WireMessage(
+                    type = ProtocolTypes.SESSION_END,
+                    sessionId = sid,
+                    senderId = hostDeviceId
+                )
+                runCatching { activeServer.broadcast(ProtocolCodec.encode(endMsg)) }
+            }
+            runCatching { activeRtc?.release() }
+            runCatching { activeServer?.stop() }
+            runCatching { mediaServer.stop() }
+        }
     }
 
     private fun handleIncomingMessage(clientId: String, remoteIp: String, raw: String) {
@@ -431,19 +449,23 @@ class HostSessionManager(
 
     private fun broadcastAssignments() {
         val count = assignmentManager.getScreenCount()
-        assignmentManager.snapshot().filter { !it.isHost }.forEach { device ->
-            val cid = deviceToClientId[device.deviceId] ?: return@forEach
-            val pos = device.assignedPosition ?: return@forEach
-            val msg = WireMessage(
-                type = ProtocolTypes.POSITION_ASSIGNED,
-                sessionId = _sessionId.value,
-                senderId = hostDeviceId,
-                targetId = device.deviceId,
-                position = pos.name,
-                screenIndex = device.screenIndex ?: 0,
-                screenCount = count
-            )
-            wsServer?.sendToClient(cid, ProtocolCodec.encode(msg))
+        val snapshot = assignmentManager.snapshot().filter { !it.isHost }
+        val sid = _sessionId.value
+        scope.launch {
+            snapshot.forEach { device ->
+                val cid = deviceToClientId[device.deviceId] ?: return@forEach
+                val pos = device.assignedPosition ?: return@forEach
+                val msg = WireMessage(
+                    type = ProtocolTypes.POSITION_ASSIGNED,
+                    sessionId = sid,
+                    senderId = hostDeviceId,
+                    targetId = device.deviceId,
+                    position = pos.name,
+                    screenIndex = device.screenIndex ?: 0,
+                    screenCount = count
+                )
+                runCatching { wsServer?.sendToClient(cid, ProtocolCodec.encode(msg)) }
+            }
         }
     }
 
@@ -463,8 +485,11 @@ class HostSessionManager(
     }
 
     private fun broadcastDual(msg: WireMessage) {
-        wsServer?.broadcast(ProtocolCodec.encode(msg))
-        webRtcManager?.broadcastSyncData(msg)
+        val encoded = ProtocolCodec.encode(msg)
+        scope.launch {
+            runCatching { wsServer?.broadcast(encoded) }
+            runCatching { webRtcManager?.broadcastSyncData(msg) }
+        }
     }
 
     private fun sendError(clientId: String, message: String) {
@@ -474,7 +499,10 @@ class HostSessionManager(
             senderId = hostDeviceId,
             errorMessage = message
         )
-        wsServer?.sendToClient(clientId, ProtocolCodec.encode(msg))
+        val encoded = ProtocolCodec.encode(msg)
+        scope.launch {
+            runCatching { wsServer?.sendToClient(clientId, encoded) }
+        }
     }
 
     private fun startHealthMonitor() {

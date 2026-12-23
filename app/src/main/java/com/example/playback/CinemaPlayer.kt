@@ -2,6 +2,8 @@ package com.example.playback
 
 import android.content.Context
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.view.Surface
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
@@ -30,19 +32,38 @@ data class PlayerSnapshot(
 )
 
 /**
- * Hardware-decoding AndroidX Media3 ExoPlayer wrapper feeding decoded video frames directly
- * into OpenGLRenderer's SurfaceTexture Surface with tuned cinema buffering.
+ * Thread-safe hardware-decoding AndroidX Media3 ExoPlayer wrapper feeding decoded video frames
+ * directly into OpenGLRenderer's SurfaceTexture Surface with tuned cinema buffering.
+ *
+ * All ExoPlayer calls are strictly marshaled onto the Main thread to prevent
+ * IllegalStateException when OpenGLRenderer invokes surface callbacks from GLThread.
  */
 @OptIn(UnstableApi::class)
 class CinemaPlayer(private val context: Context) {
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var exoPlayer: ExoPlayer? = null
+
+    @Volatile
     private var currentSurface: Surface? = null
+
+    @Volatile
     private var currentSource: String? = null
 
     private val _snapshot = MutableStateFlow(PlayerSnapshot())
     val snapshot: StateFlow<PlayerSnapshot> = _snapshot.asStateFlow()
 
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
     fun ensurePlayer(): ExoPlayer {
+        check(Looper.myLooper() == Looper.getMainLooper()) {
+            "ensurePlayer() must be invoked on the main thread"
+        }
         return exoPlayer ?: run {
             val loadControl = DefaultLoadControl.Builder()
                 .setBufferDurationsMs(
@@ -65,7 +86,7 @@ class CinemaPlayer(private val context: Context) {
                     setAudioAttributes(audioAttrs, false)
                     repeatMode = Player.REPEAT_MODE_OFF
                     addListener(playerListener)
-                    currentSurface?.let { setVideoSurface(it) }
+                    currentSurface?.takeIf { it.isValid }?.let { setVideoSurface(it) }
                 }
                 .also { exoPlayer = it }
         }
@@ -109,72 +130,112 @@ class CinemaPlayer(private val context: Context) {
 
     fun attachSurface(surface: Surface) {
         currentSurface = surface
-        exoPlayer?.setVideoSurface(surface)
+        runOnMain {
+            if (surface.isValid && currentSurface === surface) {
+                runCatching { exoPlayer?.setVideoSurface(surface) }
+                    .onFailure { err ->
+                        _snapshot.value = _snapshot.value.copy(
+                            errorMessage = "Video surface error: ${err.localizedMessage ?: "Unable to attach display"}"
+                        )
+                    }
+            }
+        }
     }
 
-    fun detachSurface() {
-        currentSurface = null
-        exoPlayer?.clearVideoSurface()
+    fun detachSurface(expectedSurface: Surface? = null) {
+        runOnMain {
+            if (expectedSurface == null || currentSurface === expectedSurface) {
+                currentSurface = null
+                runCatching { exoPlayer?.clearVideoSurface() }
+            }
+        }
     }
 
     fun loadMedia(uriString: String, autoPlay: Boolean = false) {
-        val player = ensurePlayer()
-        if (currentSource == uriString && player.playbackState != Player.STATE_IDLE) {
-            if (autoPlay) player.play()
-            return
+        runOnMain {
+            try {
+                if (uriString.isBlank()) {
+                    _snapshot.value = _snapshot.value.copy(
+                        isBuffering = false,
+                        errorMessage = "No valid video URI provided."
+                    )
+                    return@runOnMain
+                }
+                val player = ensurePlayer()
+                if (currentSource == uriString && player.playbackState != Player.STATE_IDLE) {
+                    if (autoPlay) player.play()
+                    return@runOnMain
+                }
+                currentSource = uriString
+                _snapshot.value = _snapshot.value.copy(errorMessage = null, isBuffering = true)
+                val item = MediaItem.fromUri(Uri.parse(uriString))
+                currentSurface?.takeIf { it.isValid }?.let { player.setVideoSurface(it) }
+                player.setMediaItem(item)
+                player.prepare()
+                player.playWhenReady = autoPlay
+            } catch (e: Throwable) {
+                _snapshot.value = _snapshot.value.copy(
+                    isPlaying = false,
+                    isBuffering = false,
+                    errorMessage = "Unable to open video: ${e.localizedMessage ?: e.javaClass.simpleName}"
+                )
+            }
         }
-        currentSource = uriString
-        _snapshot.value = _snapshot.value.copy(errorMessage = null, isBuffering = true)
-        val item = MediaItem.fromUri(Uri.parse(uriString))
-        player.setMediaItem(item)
-        player.prepare()
-        player.playWhenReady = autoPlay
     }
 
     fun play() {
-        exoPlayer?.play()
+        runOnMain { runCatching { exoPlayer?.play() } }
     }
 
     fun pause() {
-        exoPlayer?.pause()
+        runOnMain { runCatching { exoPlayer?.pause() } }
     }
 
     fun seekTo(positionMs: Long) {
         val clamped = positionMs.coerceAtLeast(0L)
-        exoPlayer?.seekTo(clamped)
-        _snapshot.value = _snapshot.value.copy(currentPositionMs = clamped)
+        runOnMain {
+            runCatching { exoPlayer?.seekTo(clamped) }
+            _snapshot.value = _snapshot.value.copy(currentPositionMs = clamped)
+        }
     }
 
     fun setPlaybackSpeed(speed: Float) {
         val safe = speed.coerceIn(0.5f, 2.0f)
-        exoPlayer?.playbackParameters = PlaybackParameters(safe)
+        runOnMain { runCatching { exoPlayer?.playbackParameters = PlaybackParameters(safe) } }
     }
 
     fun setVolume(volume: Float) {
-        exoPlayer?.volume = volume.coerceIn(0f, 1f)
+        val safe = volume.coerceIn(0f, 1f)
+        runOnMain { runCatching { exoPlayer?.volume = safe } }
     }
 
-    fun currentPositionMs(): Long = exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: 0L
-    fun durationMs(): Long = exoPlayer?.duration?.coerceAtLeast(0L) ?: 0L
-    fun isPlaying(): Boolean = exoPlayer?.isPlaying == true
-    fun isBuffering(): Boolean = exoPlayer?.playbackState == Player.STATE_BUFFERING
+    fun currentPositionMs(): Long = _snapshot.value.currentPositionMs
+    fun durationMs(): Long = _snapshot.value.durationMs
+    fun isPlaying(): Boolean = _snapshot.value.isPlaying
+    fun isBuffering(): Boolean = _snapshot.value.isBuffering
 
     fun pollPosition() {
-        val player = exoPlayer ?: return
-        _snapshot.value = _snapshot.value.copy(
-            currentPositionMs = player.currentPosition.coerceAtLeast(0L),
-            durationMs = player.duration.coerceAtLeast(0L),
-            isPlaying = player.isPlaying,
-            isBuffering = player.playbackState == Player.STATE_BUFFERING
-        )
+        runOnMain {
+            val player = exoPlayer ?: return@runOnMain
+            _snapshot.value = _snapshot.value.copy(
+                currentPositionMs = player.currentPosition.coerceAtLeast(0L),
+                durationMs = player.duration.coerceAtLeast(0L),
+                isPlaying = player.isPlaying,
+                isBuffering = player.playbackState == Player.STATE_BUFFERING
+            )
+        }
     }
 
     fun release() {
-        exoPlayer?.removeListener(playerListener)
-        exoPlayer?.release()
-        exoPlayer = null
-        currentSurface = null
-        currentSource = null
-        _snapshot.value = PlayerSnapshot()
+        runOnMain {
+            runCatching {
+                exoPlayer?.removeListener(playerListener)
+                exoPlayer?.release()
+            }
+            exoPlayer = null
+            currentSurface = null
+            currentSource = null
+            _snapshot.value = PlayerSnapshot()
+        }
     }
 }

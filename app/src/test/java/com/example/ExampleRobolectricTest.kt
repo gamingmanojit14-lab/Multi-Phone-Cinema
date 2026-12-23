@@ -22,7 +22,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36]) // Keep pinned to 36; Robolectric 4.16.1 does not support API 37
+@Config(sdk = [34]) // API 34 runs cleanly on both JDK 17 (GitHub Actions) and JDK 21
 class ExampleRobolectricTest {
 
     @Test

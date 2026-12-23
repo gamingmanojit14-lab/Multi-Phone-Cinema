@@ -147,9 +147,9 @@ class WebRtcSyncManager(
                     mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"))
                 }
                 pc.createAnswer(object : SimpleSdpObserver() {
-                    override fun onCreateSuccess(answer: SessionDescription?) {
-                        answer ?: return
-                        pc.setLocalDescription(SimpleSdpObserver(), answer)
+                    override fun onCreateSuccess(desc: SessionDescription?) {
+                        desc ?: return
+                        pc.setLocalDescription(SimpleSdpObserver(), desc)
                         sendSignal(
                             peerId,
                             WireMessage(
@@ -157,8 +157,8 @@ class WebRtcSyncManager(
                                 sessionId = msg.sessionId,
                                 senderId = localDeviceId,
                                 targetId = peerId,
-                                sdp = answer.description,
-                                sdpType = answer.type.canonicalForm()
+                                sdp = desc.description,
+                                sdpType = desc.type.canonicalForm()
                             )
                         )
                     }

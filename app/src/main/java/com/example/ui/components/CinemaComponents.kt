@@ -309,13 +309,15 @@ fun OpenGLVideoSurface(
     cinemaPlayer: CinemaPlayer?,
     modifier: Modifier = Modifier
 ) {
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    var glViewRef = remember { arrayOfNulls<GLSurfaceView>(1) }
     val renderer = remember {
         OpenGLRenderer(
             onSurfaceReady = { surface ->
                 cinemaPlayer?.attachSurface(surface)
             },
-            onSurfaceReleased = {
-                cinemaPlayer?.detachSurface()
+            onSurfaceReleased = { surface ->
+                cinemaPlayer?.detachSurface(surface)
             }
         )
     }
@@ -328,9 +330,29 @@ fun OpenGLVideoSurface(
     renderer.testPatternMode = testPatternMode
     renderer.flashHighlight = flashHighlight
 
-    DisposableEffect(Unit) {
+    DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_RESUME -> runCatching { glViewRef[0]?.onResume() }
+                androidx.lifecycle.Lifecycle.Event.ON_PAUSE -> runCatching { glViewRef[0]?.onPause() }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
-            renderer.release()
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            val glView = glViewRef[0]
+            glViewRef[0] = null
+            if (glView != null) {
+                runCatching {
+                    glView.queueEvent {
+                        renderer.releaseGlResources()
+                    }
+                    glView.onPause()
+                }
+            } else {
+                cinemaPlayer?.detachSurface()
+            }
         }
     }
 
@@ -339,12 +361,15 @@ fun OpenGLVideoSurface(
         factory = { ctx ->
             GLSurfaceView(ctx).apply {
                 setEGLContextClientVersion(2)
+                runCatching { setEGLConfigChooser(8, 8, 8, 8, 0, 0) }
                 preserveEGLContextOnPause = true
                 setRenderer(renderer)
                 renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
+                glViewRef[0] = this
             }
         },
         update = { view ->
+            glViewRef[0] = view
             view.requestRender()
         }
     )

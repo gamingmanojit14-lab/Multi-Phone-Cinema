@@ -5,6 +5,7 @@ import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.GLSurfaceView
 import android.opengl.Matrix
+import android.util.Log
 import android.view.Surface
 import com.example.domain.models.CalibrationSettings
 import java.nio.ByteBuffer
@@ -21,7 +22,7 @@ import javax.microedition.khronos.opengles.GL10
  */
 class OpenGLRenderer(
     private val onSurfaceReady: (Surface) -> Unit,
-    private val onSurfaceReleased: () -> Unit = {}
+    private val onSurfaceReleased: (Surface?) -> Unit = {}
 ) : GLSurfaceView.Renderer {
 
     @Volatile
@@ -75,15 +76,15 @@ class OpenGLRenderer(
     private val frameAvailable = AtomicBoolean(false)
     private val texCoordsDirty = AtomicBoolean(true)
 
-    private var aPositionLoc = 0
-    private var aTexCoordLoc = 0
-    private var uStMatrixLoc = 0
-    private var uTextureLoc = 0
-    private var uBlackBarOpacityLoc = 0
-    private var uTestPatternLoc = 0
-    private var uSliceIndexLoc = 0
-    private var uSliceCountLoc = 0
-    private var uFlashLoc = 0
+    private var aPositionLoc = -1
+    private var aTexCoordLoc = -1
+    private var uStMatrixLoc = -1
+    private var uTextureLoc = -1
+    private var uBlackBarOpacityLoc = -1
+    private var uTestPatternLoc = -1
+    private var uSliceIndexLoc = -1
+    private var uSliceCountLoc = -1
+    private var uFlashLoc = -1
 
     private val stMatrix = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
     private val vertexCoords = floatArrayOf(
@@ -106,7 +107,14 @@ class OpenGLRenderer(
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         GLES20.glClearColor(0.024f, 0.027f, 0.043f, 1f) // #06070B obsidian void
+        releaseInternalGlOnly()
+
         programHandle = buildProgram(VERTEX_SHADER, FRAGMENT_SHADER)
+        if (programHandle == 0) {
+            Log.e(TAG, "Failed to link OpenGL ES 2.0 cinema shader program")
+            return
+        }
+
         aPositionLoc = GLES20.glGetAttribLocation(programHandle, "aPosition")
         aTexCoordLoc = GLES20.glGetAttribLocation(programHandle, "aTexCoord")
         uStMatrixLoc = GLES20.glGetUniformLocation(programHandle, "uStMatrix")
@@ -118,14 +126,18 @@ class OpenGLRenderer(
         uFlashLoc = GLES20.glGetUniformLocation(programHandle, "uFlash")
 
         oesTextureId = createExternalTexture()
-        val st = SurfaceTexture(oesTextureId).apply {
-            setOnFrameAvailableListener { frameAvailable.set(true) }
+        runCatching {
+            val st = SurfaceTexture(oesTextureId).apply {
+                setOnFrameAvailableListener { frameAvailable.set(true) }
+            }
+            surfaceTexture = st
+            val surf = Surface(st)
+            videoSurface = surf
+            texCoordsDirty.set(true)
+            onSurfaceReady(surf)
+        }.onFailure { err ->
+            Log.e(TAG, "Failed to create SurfaceTexture/Surface: ${err.message}", err)
         }
-        surfaceTexture = st
-        val surf = Surface(st)
-        videoSurface = surf
-        texCoordsDirty.set(true)
-        onSurfaceReady(surf)
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -137,11 +149,15 @@ class OpenGLRenderer(
 
     override fun onDrawFrame(gl: GL10?) {
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        if (programHandle == 0 || oesTextureId == 0) return
+
         val st = surfaceTexture
         if (st != null && frameAvailable.compareAndSet(true, false)) {
             runCatching {
                 st.updateTexImage()
                 st.getTransformMatrix(stMatrix)
+            }.onFailure {
+                // Frame dropped or context recreated
             }
         }
 
@@ -151,29 +167,33 @@ class OpenGLRenderer(
 
         GLES20.glUseProgram(programHandle)
 
-        vertexBuffer.position(0)
-        GLES20.glEnableVertexAttribArray(aPositionLoc)
-        GLES20.glVertexAttribPointer(aPositionLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
+        if (aPositionLoc >= 0) {
+            vertexBuffer.position(0)
+            GLES20.glEnableVertexAttribArray(aPositionLoc)
+            GLES20.glVertexAttribPointer(aPositionLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
+        }
 
-        texBuffer.position(0)
-        GLES20.glEnableVertexAttribArray(aTexCoordLoc)
-        GLES20.glVertexAttribPointer(aTexCoordLoc, 2, GLES20.GL_FLOAT, false, 0, texBuffer)
+        if (aTexCoordLoc >= 0) {
+            texBuffer.position(0)
+            GLES20.glEnableVertexAttribArray(aTexCoordLoc)
+            GLES20.glVertexAttribPointer(aTexCoordLoc, 2, GLES20.GL_FLOAT, false, 0, texBuffer)
+        }
 
-        GLES20.glUniformMatrix4fv(uStMatrixLoc, 1, false, stMatrix, 0)
-        GLES20.glUniform1f(uBlackBarOpacityLoc, calibrationSettings.blackBarOpacity)
-        GLES20.glUniform1i(uTestPatternLoc, if (testPatternMode) 1 else 0)
-        GLES20.glUniform1f(uSliceIndexLoc, screenIndex.toFloat())
-        GLES20.glUniform1f(uSliceCountLoc, screenCount.toFloat())
-        GLES20.glUniform1f(uFlashLoc, if (flashHighlight) 1f else 0f)
+        if (uStMatrixLoc >= 0) GLES20.glUniformMatrix4fv(uStMatrixLoc, 1, false, stMatrix, 0)
+        if (uBlackBarOpacityLoc >= 0) GLES20.glUniform1f(uBlackBarOpacityLoc, calibrationSettings.blackBarOpacity)
+        if (uTestPatternLoc >= 0) GLES20.glUniform1i(uTestPatternLoc, if (testPatternMode) 1 else 0)
+        if (uSliceIndexLoc >= 0) GLES20.glUniform1f(uSliceIndexLoc, screenIndex.toFloat())
+        if (uSliceCountLoc >= 0) GLES20.glUniform1f(uSliceCountLoc, screenCount.toFloat())
+        if (uFlashLoc >= 0) GLES20.glUniform1f(uFlashLoc, if (flashHighlight) 1f else 0f)
 
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
-        GLES20.glUniform1i(uTextureLoc, 0)
+        if (uTextureLoc >= 0) GLES20.glUniform1i(uTextureLoc, 0)
 
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
 
-        GLES20.glDisableVertexAttribArray(aPositionLoc)
-        GLES20.glDisableVertexAttribArray(aTexCoordLoc)
+        if (aPositionLoc >= 0) GLES20.glDisableVertexAttribArray(aPositionLoc)
+        if (aTexCoordLoc >= 0) GLES20.glDisableVertexAttribArray(aTexCoordLoc)
     }
 
     private fun updateTexBuffer() {
@@ -191,18 +211,27 @@ class OpenGLRenderer(
         texBuffer.position(0)
     }
 
-    fun release() {
-        onSurfaceReleased()
+    /**
+     * Releases GL resources safely. Must be invoked on GLThread (via glSurfaceView.queueEvent).
+     */
+    fun releaseGlResources() {
+        val oldSurface = videoSurface
+        onSurfaceReleased(oldSurface)
+        releaseInternalGlOnly()
+    }
+
+    private fun releaseInternalGlOnly() {
         runCatching { videoSurface?.release() }
         videoSurface = null
+        runCatching { surfaceTexture?.setOnFrameAvailableListener(null) }
         runCatching { surfaceTexture?.release() }
         surfaceTexture = null
         if (oesTextureId != 0) {
-            GLES20.glDeleteTextures(1, intArrayOf(oesTextureId), 0)
+            runCatching { GLES20.glDeleteTextures(1, intArrayOf(oesTextureId), 0) }
             oesTextureId = 0
         }
         if (programHandle != 0) {
-            GLES20.glDeleteProgram(programHandle)
+            runCatching { GLES20.glDeleteProgram(programHandle) }
             programHandle = 0
         }
     }
@@ -222,23 +251,44 @@ class OpenGLRenderer(
     private fun buildProgram(vertexSrc: String, fragmentSrc: String): Int {
         val vShader = compileShader(GLES20.GL_VERTEX_SHADER, vertexSrc)
         val fShader = compileShader(GLES20.GL_FRAGMENT_SHADER, fragmentSrc)
-        return GLES20.glCreateProgram().also { program ->
-            GLES20.glAttachShader(program, vShader)
-            GLES20.glAttachShader(program, fShader)
-            GLES20.glLinkProgram(program)
-            GLES20.glDeleteShader(vShader)
-            GLES20.glDeleteShader(fShader)
+        if (vShader == 0 || fShader == 0) {
+            if (vShader != 0) GLES20.glDeleteShader(vShader)
+            if (fShader != 0) GLES20.glDeleteShader(fShader)
+            return 0
         }
+        val program = GLES20.glCreateProgram()
+        GLES20.glAttachShader(program, vShader)
+        GLES20.glAttachShader(program, fShader)
+        GLES20.glLinkProgram(program)
+        val linkStatus = IntArray(1)
+        GLES20.glGetProgramiv(program, GLES20.GL_LINK_STATUS, linkStatus, 0)
+        GLES20.glDeleteShader(vShader)
+        GLES20.glDeleteShader(fShader)
+        if (linkStatus[0] == 0) {
+            Log.e(TAG, "Program link error: ${GLES20.glGetProgramInfoLog(program)}")
+            GLES20.glDeleteProgram(program)
+            return 0
+        }
+        return program
     }
 
     private fun compileShader(type: Int, src: String): Int {
-        return GLES20.glCreateShader(type).also { shader ->
-            GLES20.glShaderSource(shader, src)
-            GLES20.glCompileShader(shader)
+        val shader = GLES20.glCreateShader(type)
+        GLES20.glShaderSource(shader, src)
+        GLES20.glCompileShader(shader)
+        val compiled = IntArray(1)
+        GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, compiled, 0)
+        if (compiled[0] == 0) {
+            Log.e(TAG, "Shader compile error ($type): ${GLES20.glGetShaderInfoLog(shader)}")
+            GLES20.glDeleteShader(shader)
+            return 0
         }
+        return shader
     }
 
     companion object {
+        private const val TAG = "OpenGLRenderer"
+
         private const val VERTEX_SHADER = """
             uniform mat4 uStMatrix;
             attribute vec4 aPosition;
